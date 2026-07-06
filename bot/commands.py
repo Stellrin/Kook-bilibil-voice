@@ -7,7 +7,12 @@ import voice
 from bot.player_card import PlayerPanelManager, parse_player_action, snapshot_player_state
 from config import Settings
 from khl import Bot, Event, EventTypes, Message, api
-from sources.bilibili import download_bilibili_audio_info
+from sources.bilibili import (
+    BilibiliSearchResult,
+    download_bilibili_audio_info,
+    looks_like_url,
+    search_first_bilibili_video,
+)
 from storage.cache import cleanup_cache, read_index, write_index
 from utils import get_display_name
 
@@ -235,11 +240,40 @@ class CommandHandlers:
             if current is asyncio.current_task():
                 self._panel_refresh_tasks.pop(guild_id, None)
 
-    async def enqueue_bilibili(self, msg: Message, music_url: str) -> None:
+    async def resolve_bilibili_target(
+        self,
+        msg: Message,
+        target: str,
+    ) -> tuple[str, BilibiliSearchResult | None] | None:
+        target = (target or "").strip()
+        if not target:
+            await msg.ctx.channel.send("请输入 B 站链接或搜索关键词")
+            return None
+
+        if looks_like_url(target):
+            return target, None
+
+        await msg.ctx.channel.send(f"正在搜索 B 站：{target}")
+        try:
+            result = await asyncio.to_thread(search_first_bilibili_video, target)
+        except Exception as exc:
+            await self.send_error(msg, "搜索失败", exc)
+            return None
+
+        detail = f" - {result.author}" if result.author else ""
+        await msg.ctx.channel.send(f"已找到：{result.title}{detail}")
+        return result.url, result
+
+    async def enqueue_bilibili(self, msg: Message, target: str) -> None:
         voice_channel_id = await self.require_voice_channel(msg)
         if voice_channel_id is None:
             return
 
+        resolved = await self.resolve_bilibili_target(msg, target)
+        if resolved is None:
+            return
+
+        music_url, _search_result = resolved
         await msg.ctx.channel.send("正在解析 B 站音频...")
         try:
             audio = await asyncio.to_thread(
@@ -456,12 +490,12 @@ def register_commands(bot: Bot, settings: Settings) -> CommandHandlers:
         await handlers.join_vc(msg)
 
     @bot.command(name="play")
-    async def play(msg: Message, music_url: str):
-        await handlers.enqueue_bilibili(msg, music_url)
+    async def play(msg: Message, *target: str):
+        await handlers.enqueue_bilibili(msg, " ".join(target))
 
     @bot.command(name="点歌")
-    async def song(msg: Message, target: str):
-        await handlers.enqueue_bilibili(msg, target)
+    async def song(msg: Message, *target: str):
+        await handlers.enqueue_bilibili(msg, " ".join(target))
 
     @bot.command(name="跳过")
     async def skip_cn(msg: Message, amount: int = 1):

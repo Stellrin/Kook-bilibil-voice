@@ -1,13 +1,99 @@
 import hashlib
+import html
+import json
 import os
 import re
 import subprocess
 import time
 from dataclasses import asdict, dataclass
+from http.cookiejar import CookieJar
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlparse
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from storage.cache import find_audio_files, read_index, write_index
+
+BILIBILI_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
+BILIBILI_SEARCH_URL = "https://api.bilibili.com/x/web-interface/wbi/search/type"
+BILIBILI_BANGUMI_URL = "https://www.bilibili.com/bangumi/play/{episode_id}"
+BILIBILI_VIDEO_URL = "https://www.bilibili.com/video/{bvid}"
+BILIBILI_ID_RE = re.compile(r"^(BV[a-zA-Z0-9]+|av\d+|ep\d+|ss\d+|md\d+)$")
+BILIBILI_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/126.0 Safari/537.36"
+    ),
+    "Referer": "https://www.bilibili.com/",
+    "Accept": "application/json, text/plain, */*",
+}
+BILIBILI_WBI_MIXIN_KEY_TABLE = [
+    46,
+    47,
+    18,
+    2,
+    53,
+    8,
+    23,
+    32,
+    15,
+    50,
+    10,
+    31,
+    58,
+    3,
+    45,
+    35,
+    27,
+    43,
+    5,
+    49,
+    33,
+    9,
+    42,
+    19,
+    29,
+    28,
+    14,
+    39,
+    12,
+    38,
+    41,
+    13,
+    37,
+    48,
+    7,
+    16,
+    24,
+    55,
+    40,
+    61,
+    26,
+    17,
+    0,
+    1,
+    60,
+    51,
+    30,
+    4,
+    22,
+    25,
+    54,
+    21,
+    56,
+    59,
+    6,
+    63,
+    57,
+    62,
+    11,
+    36,
+    20,
+    34,
+    44,
+    52,
+]
 
 
 @dataclass(frozen=True)
@@ -19,6 +105,16 @@ class BilibiliAudio:
     cover_file: str | None = None
     cover_url: str | None = None
     from_cache: bool = False
+
+
+@dataclass(frozen=True)
+class BilibiliSearchResult:
+    bvid: str
+    title: str
+    url: str
+    author: str = ""
+    duration: str = ""
+    play_count: int = 0
 
 
 def extract_kmd_url(text: str) -> str:
@@ -36,6 +132,22 @@ def extract_kmd_url(text: str) -> str:
     return text
 
 
+def looks_like_url(text: str) -> bool:
+    value = extract_kmd_url(text or "").strip()
+    if not value:
+        return False
+
+    if BILIBILI_ID_RE.match(value):
+        return True
+
+    if re.search(r"https?://", value, re.IGNORECASE):
+        return True
+
+    parsed = urlparse(value if "://" in value else "https://" + value)
+    host = (parsed.netloc or "").lower()
+    return host.endswith("bilibili.com") or host.endswith("b23.tv")
+
+
 def trim_bilibili_url(url: str) -> str:
     """
     Normalize a Bilibili URL for cache lookup and yutto.
@@ -44,6 +156,11 @@ def trim_bilibili_url(url: str) -> str:
         return url
 
     url = extract_kmd_url(url).strip()
+    if BILIBILI_ID_RE.match(url):
+        if url.startswith(("ep", "ss", "md")):
+            return BILIBILI_BANGUMI_URL.format(episode_id=url)
+        return BILIBILI_VIDEO_URL.format(bvid=url)
+
     parsed = urlparse(url)
     if not parsed.scheme:
         url = "https://" + url
@@ -101,6 +218,99 @@ def _cover_file_from_index(index: dict, cache_dir: Path) -> str | None:
 
     covers = find_cover_files(cache_dir)
     return str(covers[0]) if covers else None
+
+
+def _strip_html(value: str | None) -> str:
+    if not value:
+        return ""
+    return html.unescape(re.sub(r"<[^>]+>", "", str(value))).strip()
+
+
+def _to_int(value) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _request_json(opener, url: str, timeout: int) -> dict:
+    request = Request(url, headers=BILIBILI_HEADERS)
+    with opener.open(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8", errors="replace"))
+
+
+def _file_stem_from_url(url: str) -> str:
+    filename = urlparse(url).path.rsplit("/", 1)[-1]
+    return filename.split(".", 1)[0]
+
+
+def _get_wbi_mixin_key(opener, timeout: int) -> str:
+    payload = _request_json(opener, BILIBILI_NAV_URL, timeout)
+    wbi_img = (payload.get("data") or {}).get("wbi_img") or {}
+    raw_key = _file_stem_from_url(wbi_img.get("img_url") or "") + _file_stem_from_url(
+        wbi_img.get("sub_url") or ""
+    )
+    if not raw_key:
+        raise RuntimeError("Bilibili WBI key is unavailable")
+    return "".join(raw_key[index] for index in BILIBILI_WBI_MIXIN_KEY_TABLE if index < len(raw_key))[:32]
+
+
+def _signed_wbi_query(params: dict, mixin_key: str) -> str:
+    clean_params = {key: re.sub(r"[!'()*]", "", str(value)) for key, value in params.items()}
+    clean_params["wts"] = str(int(time.time()))
+    query = urlencode(sorted(clean_params.items()))
+    w_rid = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
+    return f"{query}&w_rid={w_rid}"
+
+
+def search_bilibili_videos(keyword: str, page: int = 1, timeout: int = 15) -> list[BilibiliSearchResult]:
+    keyword = (keyword or "").strip()
+    if not keyword:
+        raise ValueError("搜索关键词不能为空")
+
+    try:
+        opener = build_opener(HTTPCookieProcessor(CookieJar()))
+        query = _signed_wbi_query(
+            {"search_type": "video", "keyword": keyword, "page": max(1, int(page))},
+            _get_wbi_mixin_key(opener, timeout),
+        )
+        payload = _request_json(opener, f"{BILIBILI_SEARCH_URL}?{query}", timeout)
+    except HTTPError as exc:
+        raise RuntimeError(f"Bilibili 搜索失败，HTTP {exc.code}") from exc
+    except (URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Bilibili 搜索失败: {exc}") from exc
+
+    if payload.get("code") != 0:
+        message = payload.get("message") or payload.get("msg") or "unknown error"
+        raise RuntimeError(f"Bilibili 搜索失败: {message}")
+
+    data = payload.get("data") or {}
+    items = data.get("result") or []
+    results: list[BilibiliSearchResult] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        bvid = str(item.get("bvid") or "").strip()
+        if not bvid:
+            continue
+        results.append(
+            BilibiliSearchResult(
+                bvid=bvid,
+                title=_strip_html(item.get("title")) or bvid,
+                url=BILIBILI_VIDEO_URL.format(bvid=bvid),
+                author=str(item.get("author") or "").strip(),
+                duration=str(item.get("duration") or "").strip(),
+                play_count=_to_int(item.get("play")),
+            )
+        )
+    return results
+
+
+def search_first_bilibili_video(keyword: str, timeout: int = 15) -> BilibiliSearchResult:
+    results = search_bilibili_videos(keyword, timeout=timeout)
+    if not results:
+        raise LookupError(f"未找到与“{keyword}”相关的 B 站视频")
+    return results[0]
 
 
 def download_bilibili_audio_info(

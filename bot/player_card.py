@@ -251,7 +251,7 @@ def _idle_text(status: str, state: dict[str, Any]) -> Element.Text:
     ]
     if volume is not None:
         lines.append(f"音量：{int(float(volume) * 100)}%")
-    lines.append("发送 `/点歌 <B站链接>` 添加歌曲")
+    lines.append("发送 `/点歌 <B站链接或关键词>` 添加歌曲")
     return Element.Text("\n".join(lines), Types.Text.KMD)
 
 

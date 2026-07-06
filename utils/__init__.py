@@ -4,10 +4,14 @@ from urllib.parse import urlparse
 
 from sources.bilibili import (
     BilibiliAudio,
+    BilibiliSearchResult,
     download_bilibili_audio,
     download_bilibili_audio_info,
     extract_kmd_url,
+    looks_like_url,
     resolve_bilibili_cache_key,
+    search_bilibili_videos,
+    search_first_bilibili_video,
     trim_bilibili_url,
 )
 from storage.cache import cleanup_cache
@@ -35,12 +39,16 @@ def ensure_executable(name: str) -> str | None:
 
 __all__ = [
     "BilibiliAudio",
+    "BilibiliSearchResult",
     "cleanup_cache",
     "download_bilibili_audio",
     "download_bilibili_audio_info",
     "ensure_executable",
     "extract_kmd_url",
     "get_display_name",
+    "looks_like_url",
     "resolve_bilibili_cache_key",
+    "search_bilibili_videos",
+    "search_first_bilibili_video",
     "trim_bilibili_url",
 ]
