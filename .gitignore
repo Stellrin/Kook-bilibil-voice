@@ -1,4 +1,11 @@
 __pycache__/
 cache/
+.env
+.venv/
+venv/
 *.ipynb
-test.py
+tests/
+.pytest_cache/
+
+.agents/
+AGENTS.MD
